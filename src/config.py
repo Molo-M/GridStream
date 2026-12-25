@@ -11,8 +11,14 @@ REQUEST_TIMEOUT = 10
 MAX_RETRIES = 5
 RETRY_WAIT = 5
 
+# The API allows about 2 requests a minute per endpoint (fewer when it is busy),
+# so wait 30 seconds between requests.
+SECONDS_BETWEEN_REQUESTS = 30
+
 # The project folder (one level above this src/ folder)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Where the downloaded frequency history is saved (one file per day)
-RAW_DATA_PATH = PROJECT_ROOT / "data" / "history" / "frequency"
+# Downloaded history, one folder per data feed and one file per day
+HISTORY_PATH = PROJECT_ROOT / "data" / "history"
+FREQUENCY_DATA_PATH = HISTORY_PATH / "frequency"
+PUBLIC_POWER_DATA_PATH = HISTORY_PATH / "public_power"

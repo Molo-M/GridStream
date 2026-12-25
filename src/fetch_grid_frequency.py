@@ -1,19 +1,24 @@
+"""Grid frequency: fetch it from the API and save it as one file per day."""
+
 import json
 import time
 from datetime import datetime, timezone
 
-import requests
-
-from src.config import BASE_URL, MAX_RETRIES, RAW_DATA_PATH, REQUEST_TIMEOUT, RETRY_WAIT
+from src import api_client
+from src.config import FREQUENCY_DATA_PATH, SECONDS_BETWEEN_REQUESTS
 
 # A full UTC day has 24 x 60 x 60 seconds, so 86,400 one-second values
 SECONDS_PER_DAY = 86_400
 
-
-def backoff_wait(attempt):
-    """How long to wait after a failed attempt: 5, 10, 20, 40... seconds.
-    The wait doubles each time, so a busy server gets more time to recover."""
-    return RETRY_WAIT * 2 ** (attempt - 1)
+# A whole day in one request can be too much for the API, so each day is
+# fetched in four 6-hour pieces (UTC). Each piece ends one second before the
+# next one starts, so no second is fetched twice. 4 x 21,600 = 86,400 values.
+PIECES = [
+    ("00:00:00", "05:59:59"),
+    ("06:00:00", "11:59:59"),
+    ("12:00:00", "17:59:59"),
+    ("18:00:00", "23:59:59"),
+]
 
 
 def get_grid_frequency(start, end, region="DE-Freiburg"):
@@ -22,56 +27,51 @@ def get_grid_frequency(start, end, region="DE-Freiburg"):
     for example "2026-12-22T08:00:00Z". The API includes the end time and
     allows at most 3 days per request. Returns the API's response as a
     dictionary, or None if every attempt failed."""
-    url = f"{BASE_URL}/v2/frequency"
     params = {"region": region, "start": start, "end": end}
-    headers = {"accept": "application/json"}
-
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            # Ask the API for the data
-            response = requests.get(
-                url, params=params, headers=headers, timeout=REQUEST_TIMEOUT
-            )
-            # Turn a bad status (4xx or 5xx) into an HTTPError
-            response.raise_for_status()
-            freq_data = response.json()
-            print(
-                f"Fetched frequency data from {freq_data.get('available_from')} "
-                f"to {freq_data.get('available_until')}"
-            )
-            return freq_data
-
-        except requests.exceptions.HTTPError as error:
-            status = response.status_code
-            # 429 (too many requests) and 5xx (server busy or broken) are usually
-            # temporary, so they are worth retrying. Anything else (like 400 or
-            # 404) means the request itself is wrong, so trying again won't help.
-            if status != 429 and status < 500:
-                print(f"Could not fetch grid frequency: {error}")
-                return None
-            print(f"Attempt {attempt} failed: {error}")
-            # On 429 the API says how many seconds to wait (Retry-After).
-            # Without that header, fall back to our own growing wait.
-            wait = int(response.headers.get("Retry-After", backoff_wait(attempt)))
-
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-        ) as error:
-            # No answer at all (slow server or network problem): also worth retrying
-            print(f"Attempt {attempt} failed: {error}")
-            wait = backoff_wait(attempt)
-
-        # Wait before the next attempt (not after the last one)
-        if attempt < MAX_RETRIES:
-            print(f"Waiting {wait} seconds before trying again")
-            time.sleep(wait)
-
-    print(f"Giving up on grid frequency after {MAX_RETRIES} attempts")
-    return None
+    freq_data = api_client.get_json("/v2/frequency", params, "grid frequency")
+    if freq_data is not None:
+        print(
+            f"Fetched frequency data from {freq_data.get('available_from')} "
+            f"to {freq_data.get('available_until')}"
+        )
+    return freq_data
 
 
-def save_raw_data(freq_data, date, path=RAW_DATA_PATH):
+def fetch_day(day):
+    """Fetch one full UTC day, piece by piece, and join the pieces.
+    Returns the API response shape with the whole day in "data",
+    or None if any piece failed (a half day is not saved)."""
+    all_records = []
+    last_response = None
+
+    for number, (start_time, end_time) in enumerate(PIECES):
+        # Pause before every piece except the first, to stay under the rate limit
+        if number > 0:
+            time.sleep(SECONDS_BETWEEN_REQUESTS)
+
+        # Ask the API for this 6-hour piece
+        response = get_grid_frequency(
+            start=f"{day}T{start_time}Z", end=f"{day}T{end_time}Z"
+        )
+        if response is None:
+            print(f"Piece {start_time}-{end_time} of {day} failed")
+            return None
+
+        # Add this piece's values to the day
+        all_records.extend(response.get("data") or [])
+        last_response = response
+
+    # Build one response for the whole day: keep the other fields (licence,
+    # region, unit...) from the last piece, but with all the day's values
+    day_data = dict(last_response)  # a copy, so the original stays unchanged
+    day_data["data"] = all_records
+    # "available_from" came from the last piece, so set it to midnight,
+    # the true start of the day
+    day_data["available_from"] = f"{day}T00:00:00+00:00"
+    return day_data
+
+
+def save_raw_data(freq_data, date, path=FREQUENCY_DATA_PATH):
     """Save one day of frequency values as JSON Lines (one value per line),
     plus a small .meta.json file saying when and what was downloaded."""
     records = freq_data.get("data") or []

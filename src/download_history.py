@@ -1,55 +1,13 @@
+"""Download past data for every feed and save it as one file per day.
+Run from the project folder, for example:
+    python -m src.download_history --start 2026-12-14 --end 2026-12-20"""
+
 import argparse
 import time
 from datetime import date, timedelta
 
 from src import fetch_grid_frequency
-
-# The API allows about 2 requests a minute (fewer when it is busy),
-# so wait 30 seconds between requests.
-SECONDS_BETWEEN_REQUESTS = 30
-
-# A whole day in one request can be too much for the API, so each day is
-# fetched in four 6-hour pieces (UTC). Each piece ends one second before the
-# next one starts, so no second is fetched twice. 4 x 21,600 = 86,400 values.
-PIECES = [
-    ("00:00:00", "05:59:59"),
-    ("06:00:00", "11:59:59"),
-    ("12:00:00", "17:59:59"),
-    ("18:00:00", "23:59:59"),
-]
-
-
-def fetch_day(day):
-    """Fetch one full UTC day, piece by piece, and join the pieces.
-    Returns the API response shape with the whole day in "data",
-    or None if any piece failed (a half day is not saved)."""
-    all_records = []
-    last_response = None
-
-    for number, (start_time, end_time) in enumerate(PIECES):
-        # Pause before every piece except the first, to stay under the rate limit
-        if number > 0:
-            time.sleep(SECONDS_BETWEEN_REQUESTS)
-
-        # Make api call to get grid frequency data 
-        response = fetch_grid_frequency.get_grid_frequency(
-            start=f"{day}T{start_time}Z", end=f"{day}T{end_time}Z"
-        )
-        if response is None:
-            print(f"Piece {start_time}-{end_time} of {day} failed")
-            return None
-
-        # Add this piece's values to the day
-        all_records.extend(response.get("data") or [])
-        last_response = response
-
-    # Build one response for the whole day: keep the other fields (licence,
-    # region, unit...) from the last piece, but with all the day's values
-    day_data = dict(last_response) # Makes a copy of the last_response
-    day_data["data"] = all_records
-    # "available_from" also came from the last piece, so this sets it to midnight, the true start of the day
-    day_data["available_from"] = f"{day}T00:00:00+00:00"
-    return day_data
+from src.config import SECONDS_BETWEEN_REQUESTS
 
 
 def download_history(start_day, end_day):
@@ -57,12 +15,15 @@ def download_history(start_day, end_day):
     day = start_day
     while day <= end_day:
         print(f"--- {day} ---")
-        data = fetch_day(day)
-        if data is None:
-            print(f"No data saved for {day}, skipping it")
+
+        # Grid frequency: fetch the whole day in pieces, then save it
+        frequency = fetch_grid_frequency.fetch_day(day)
+        if frequency is None:
+            print(f"No frequency data saved for {day}, skipping it")
         else:
-            # Save data from api to file 
-            fetch_grid_frequency.save_raw_data(freq_data=data, date=str(day))
+            fetch_grid_frequency.save_raw_data(freq_data=frequency, date=str(day))
+
+        # Public power will be added here, once its response shape is confirmed.
 
         # Move on to the next day, pausing first for the rate limit
         day += timedelta(days=1)
@@ -72,7 +33,7 @@ def download_history(start_day, end_day):
 
 def main():
     # Read --start and --end from the command line
-    parser = argparse.ArgumentParser(description="Download past grid frequency data.")
+    parser = argparse.ArgumentParser(description="Download past energy data.")
     parser.add_argument("--start", required=True, help="first day, e.g. 2026-12-14")
     parser.add_argument("--end", required=True, help="last day, e.g. 2026-12-20")
     args = parser.parse_args()
